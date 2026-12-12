@@ -4,18 +4,24 @@ Streamlit app. Polls NSE's public website APIs during market hours:
   • Block & bulk deals (named institutional trades) as they print
   • Big-money stocks: top traded value + volume spikes, with delivery %
   • FII / DII cash-market totals the moment NSE publishes them (~6–7 pm IST)
+  • Hover (or tap) any stock in a table to see its intraday price chart
 
 Information only — not investment advice.
 """
 from __future__ import annotations
 
+import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import requests
+import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 
 IST = timezone(timedelta(hours=5, minutes=30))
 REFRESH_SECONDS = int(os.environ.get("REFRESH_SECONDS", "30"))
@@ -196,15 +202,69 @@ def market_status() -> str:
     return "Open" if open_ else "Closed"
 
 
+
+def _intraday(sess: requests.Session, symbol: str) -> list:
+    """Today's price line for one stock as [[epoch_ms, price], ...], about 150 points."""
+    try:
+        r = sess.get(f"{BASE}/api/chart-databyindex?index={requests.utils.quote(symbol)}EQN", timeout=10)
+        j = r.json()
+        pts = j.get("grapthData") or j.get("graphData") or []
+        pts = [[int(p[0]), float(p[1])] for p in pts if p and p[1] is not None]
+        if len(pts) > 150:
+            step = len(pts) / 150
+            pts = [pts[int(i * step)] for i in range(150)] + [pts[-1]]
+        return pts
+    except Exception:
+        return []
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def charts_for(symbols: tuple) -> dict:
+    """Intraday lines for up to 40 stocks, fetched in parallel."""
+    syms = list(dict.fromkeys(s for s in symbols if s))[:40]
+    try:
+        sess = nse_session()
+    except Exception:
+        return {}
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        return dict(zip(syms, ex.map(lambda s: _intraday(sess, s), syms)))
+
 # ---------------------------------------------------------------------- UI
 
 st.set_page_config(page_title="Live institutional money tracker", page_icon="📈", layout="wide")
+
+
+def theme_type() -> str:
+    try:
+        return st.context.theme.type or "light"
+    except Exception:
+        return "light"
+
+
+DARK = theme_type() == "dark"
+PAL = {
+    "bg": "#0e1117" if DARK else "#ffffff",
+    "panel": "#161b26" if DARK else "#f7f8fa",
+    "fg": "#e8eaed" if DARK else "#1b1f24",
+    "muted": "#9aa3ae" if DARK else "#667085",
+    "line": "#2a3140" if DARK else "#e4e7ec",
+    "up": "#22c55e" if DARK else "#16a34a",
+    "down": "#f05252" if DARK else "#dc2626",
+    "accent": "#60a5fa" if DARK else "#2563eb",
+    "hover": "#1d2433" if DARK else "#eef2f7",
+}
+PLOTLY_TEMPLATE = "plotly_dark" if DARK else "plotly_white"
+
 st.markdown(
-    """
+    f"""
     <style>
-      .block-container{padding-top:1.2rem;padding-bottom:2rem;max-width:1100px}
-      [data-testid="stMetricValue"]{font-size:1.4rem}
-      .small{color:#888;font-size:.8rem}
+      .block-container{{padding-top:1.2rem;padding-bottom:2rem;max-width:1150px}}
+      [data-testid="stMetric"]{{background:{PAL['panel']};border:1px solid {PAL['line']};
+        border-radius:12px;padding:12px 14px}}
+      [data-testid="stMetricValue"]{{font-size:1.45rem}}
+      .small{{color:{PAL['muted']};font-size:.82rem}}
+      .pill{{display:inline-block;padding:2px 10px;border-radius:999px;font-size:.8rem;
+        font-weight:600;margin-right:6px}}
     </style>
     """,
     unsafe_allow_html=True,
@@ -224,28 +284,237 @@ def show_error(what: str, e: Exception):
     )
 
 
+def short_type(s: str) -> str:
+    parts = []
+    if "Indian" in s:
+        parts.append("Indian")
+    if "Foreign" in s:
+        parts.append("Foreign")
+    return " + ".join(parts)
+
+
 def top_by_stock(df: pd.DataFrame, side: str) -> pd.DataFrame:
     d = df[(df["side"] == side) & df["who"].isin(["Indian institution", "Foreign institution"])]
     if d.empty:
         return d
     g = (d.groupby("symbol")
-           .agg(value_cr=("value_cr", "sum"), who=("who", lambda s: ", ".join(sorted(set(s)))),
-                buyers=("client", lambda s: ", ".join(list(dict.fromkeys(s))[:3])))
+           .agg(value_cr=("value_cr", "sum"),
+                who=("who", lambda s: short_type(", ".join(set(s)))),
+                names=("client", lambda s: ", ".join(list(dict.fromkeys(s))[:3])))
            .sort_values("value_cr", ascending=False).head(5).reset_index())
     g["value_cr"] = g["value_cr"].round(1)
     return g
+
+
+def style_fig(fig, height=320):
+    fig.update_layout(
+        template=PLOTLY_TEMPLATE, height=height, margin=dict(l=8, r=8, t=36, b=8),
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(size=12), legend=dict(orientation="h", y=1.08, x=0),
+        hoverlabel=dict(font_size=12),
+    )
+    return fig
+
+
+def show_fig(fig):
+    st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+
+
+# ------------------------------------------------- table with hover charts
+
+HOVER_TABLE_JS = r"""
+<div id="wrap"><table id="t"><thead><tr id="h"></tr></thead><tbody id="b"></tbody></table>
+<div id="card" hidden><div class="ch"><span id="cs"></span><span id="cp"></span></div>
+<div id="cc" class="sub"></div><svg id="sv" role="img" aria-label="Intraday price chart"></svg>
+<div class="ft"><span id="t0"></span><span id="hl"></span><span id="t1"></span></div></div></div>
+<script>
+const D = __DATA__, P = __PAL__;
+const root = document.documentElement;
+Object.entries(P).forEach(([k, v]) => root.style.setProperty('--' + k, v));
+const fmt = {
+  cr: v => v == null ? '–' : '₹' + Number(v).toLocaleString('en-IN', {maximumFractionDigits: 1}) + ' cr',
+  scr: v => v == null ? '–' : (v >= 0 ? '+' : '-') + '₹' + Math.abs(v).toLocaleString('en-IN', {maximumFractionDigits: 0}) + ' cr',
+  pct: v => v == null ? '–' : (v >= 0 ? '+' : '') + Number(v).toFixed(2) + '%',
+  dpct: v => v == null ? '–' : Number(v).toFixed(1) + '%',
+  price: v => v == null ? '–' : '₹' + Number(v).toLocaleString('en-IN', {maximumFractionDigits: 2}),
+  x: v => v == null ? '–' : Number(v).toFixed(1) + '×',
+  text: v => v == null ? '' : String(v),
+};
+const h = document.getElementById('h'), b = document.getElementById('b');
+D.cols.forEach(c => { const th = document.createElement('th'); th.textContent = c.label; th.className = c.align || ''; h.append(th); });
+const maxOf = {};
+D.cols.filter(c => c.bar).forEach(c => { maxOf[c.key] = Math.max(1e-9, ...D.rows.map(r => Math.abs(r[c.key] || 0))); });
+D.rows.forEach(r => {
+  const tr = document.createElement('tr'); tr.dataset.sym = r[D.key];
+  D.cols.forEach(c => {
+    const td = document.createElement('td'); td.className = c.align || '';
+    const v = r[c.key];
+    if (c.key === D.key) {
+      const s = document.createElement('span'); s.className = 'sym'; s.textContent = v;
+      const pts = D.charts[v] || [];
+      td.append(s);
+      if (pts.length > 1) td.append(spark(pts));
+    } else if (c.pill) {
+      String(v || '').split(' + ').filter(Boolean).forEach(p => {
+        const s = document.createElement('span'); s.className = 'pill ' + (p === 'Indian' ? 'in' : 'fo'); s.textContent = p; td.append(s);
+      });
+    } else {
+      const span = document.createElement('span'); span.textContent = fmt[c.fmt || 'text'](v);
+      if (c.sign && v != null) span.className = v >= 0 ? 'up' : 'down';
+      if (c.color) span.className = c.color;
+      if (c.bar && v != null) {
+        const bar = document.createElement('div'); bar.className = 'bar ' + (c.color || (v >= 0 ? 'upb' : 'downb'));
+        bar.style.width = (Math.abs(v) / maxOf[c.key] * 100) + '%';
+        td.classList.add('hasbar'); td.append(bar);
+      }
+      if (c.small) span.classList.add('muted');
+      td.append(span);
+    }
+    tr.append(td);
+  });
+  b.append(tr);
+});
+
+function istFmt(ms) {
+  const d = new Date(ms);
+  const shifted = new Date(D.firstMs).getUTCHours() === 9;  // NSE stamps IST as if it were UTC
+  const hh = shifted ? d.getUTCHours() : Number(d.toLocaleString('en-GB', {hour: '2-digit', hour12: false, timeZone: 'Asia/Kolkata'}));
+  const mm = shifted ? d.getUTCMinutes() : Number(d.toLocaleString('en-GB', {minute: '2-digit', timeZone: 'Asia/Kolkata'}));
+  return String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
+}
+function spark(pts) {
+  const ns = 'http://www.w3.org/2000/svg', w = 64, ht = 20;
+  const s = document.createElementNS(ns, 'svg'); s.setAttribute('width', w); s.setAttribute('height', ht); s.classList.add('mini');
+  const ys = pts.map(p => p[1]), lo = Math.min(...ys), hi = Math.max(...ys), t0 = pts[0][0], t1 = pts[pts.length - 1][0];
+  const d = pts.map((p, i) => (i ? 'L' : 'M') + ((p[0] - t0) / Math.max(1, t1 - t0) * w).toFixed(1) + ',' + (ht - 2 - (p[1] - lo) / Math.max(1e-9, hi - lo) * (ht - 4)).toFixed(1)).join('');
+  const path = document.createElementNS(ns, 'path'); path.setAttribute('d', d);
+  path.setAttribute('class', ys[ys.length - 1] >= ys[0] ? 'lup' : 'ldown'); s.append(path); return s;
+}
+function draw(sym) {
+  const pts = D.charts[sym] || [], card = document.getElementById('card'), sv = document.getElementById('sv');
+  document.getElementById('cs').textContent = sym;
+  sv.replaceChildren();
+  if (pts.length < 2) {
+    document.getElementById('cp').textContent = '';
+    document.getElementById('cc').textContent = 'Intraday chart not available yet';
+    ['t0', 'hl', 't1'].forEach(i => document.getElementById(i).textContent = '');
+    return;
+  }
+  const W = 280, H = 120, ns = 'http://www.w3.org/2000/svg';
+  sv.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  const ys = pts.map(p => p[1]), lo = Math.min(...ys), hi = Math.max(...ys), pad = (hi - lo) * 0.08 || 1;
+  const t0 = pts[0][0], t1 = pts[pts.length - 1][0];
+  const X = t => (t - t0) / Math.max(1, t1 - t0) * W, Y = v => H - 4 - (v - lo + pad) / (hi - lo + 2 * pad) * (H - 8);
+  const up = ys[ys.length - 1] >= ys[0], col = up ? P.up : P.down;
+  const line = pts.map((p, i) => (i ? 'L' : 'M') + X(p[0]).toFixed(1) + ',' + Y(p[1]).toFixed(1)).join('');
+  const defs = document.createElementNS(ns, 'defs');
+  defs.innerHTML = `<linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${col}" stop-opacity=".35"/><stop offset="1" stop-color="${col}" stop-opacity="0"/></linearGradient>`;
+  sv.append(defs);
+  const area = document.createElementNS(ns, 'path');
+  area.setAttribute('d', line + `L${X(t1).toFixed(1)},${H}L0,${H}Z`); area.setAttribute('fill', 'url(#g)'); sv.append(area);
+  const base = document.createElementNS(ns, 'line');
+  base.setAttribute('x1', 0); base.setAttribute('x2', W); base.setAttribute('y1', Y(ys[0])); base.setAttribute('y2', Y(ys[0]));
+  base.setAttribute('class', 'base'); sv.append(base);
+  const pl = document.createElementNS(ns, 'path'); pl.setAttribute('d', line); pl.setAttribute('stroke', col);
+  pl.setAttribute('fill', 'none'); pl.setAttribute('stroke-width', 2); sv.append(pl);
+  const dot = document.createElementNS(ns, 'circle'); dot.setAttribute('cx', X(t1)); dot.setAttribute('cy', Y(ys[ys.length - 1]));
+  dot.setAttribute('r', 3.5); dot.setAttribute('fill', col); sv.append(dot);
+  const last = ys[ys.length - 1], chg = (last / ys[0] - 1) * 100;
+  document.getElementById('cp').textContent = fmt.price(last);
+  const cc = document.getElementById('cc'); cc.textContent = (chg >= 0 ? '▲ ' : '▼ ') + fmt.pct(chg) + ' since first trade today';
+  cc.className = 'sub ' + (up ? 'up' : 'down');
+  document.getElementById('t0').textContent = istFmt(t0);
+  document.getElementById('t1').textContent = istFmt(t1);
+  document.getElementById('hl').textContent = 'L ' + fmt.price(lo) + ' · H ' + fmt.price(hi);
+}
+const card = document.getElementById('card'), wrap = document.getElementById('wrap');
+let pinned = null;
+function show(tr) {
+  draw(tr.dataset.sym); card.hidden = false;
+  const cw = card.offsetWidth, ch = card.offsetHeight, H = window.innerHeight;
+  let top = tr.offsetTop + tr.offsetHeight + 4;
+  if (top + ch > H) top = tr.offsetTop - ch - 4;
+  top = Math.max(0, Math.min(top, H - ch));
+  const left = Math.max(0, wrap.clientWidth - cw - 8);
+  card.style.top = top + 'px'; card.style.left = left + 'px';
+  document.querySelectorAll('tr.on').forEach(x => x.classList.remove('on')); tr.classList.add('on');
+}
+function hide() { if (!pinned) { card.hidden = true; document.querySelectorAll('tr.on').forEach(x => x.classList.remove('on')); } }
+b.querySelectorAll('tr').forEach(tr => {
+  tr.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse' && !pinned) show(tr); });
+  tr.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') hide(); });
+  tr.addEventListener('click', () => {
+    if (pinned === tr) { pinned = null; hide(); return; }
+    pinned = tr; show(tr);
+  });
+});
+document.addEventListener('click', e => { if (!e.target.closest('tr')) { pinned = null; hide(); } });
+</script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:"Source Sans Pro","Inter",system-ui,sans-serif;color:var(--fg);background:transparent;font-size:14px}
+#wrap{position:relative;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+table{width:100%;border-collapse:collapse}
+th{font-size:12px;font-weight:600;color:var(--muted);text-align:left;padding:9px 10px;background:var(--panel);border-bottom:1px solid var(--line)}
+td{padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:middle;position:relative;white-space:nowrap}
+tr:last-child td{border-bottom:0}
+tbody tr{cursor:pointer;transition:background .12s}
+tbody tr:hover,tbody tr.on{background:var(--hover)}
+.r{text-align:right}
+.sym{font-weight:700;margin-right:8px}
+.mini{vertical-align:middle}
+.mini path{fill:none;stroke-width:1.6}
+.lup{stroke:var(--up)}.ldown{stroke:var(--down)}
+.up{color:var(--up);font-weight:600}.down{color:var(--down);font-weight:600}
+.muted{color:var(--muted);font-size:12px;white-space:normal}
+td.hasbar span{position:relative}
+.bar{position:absolute;top:6px;bottom:6px;right:6px;border-radius:4px;opacity:.18}
+.upb{background:var(--up)}.downb{background:var(--down)}
+.pill{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:700;margin-right:4px}
+.pill.in{background:rgba(249,115,22,.16);color:#f97316}.pill.fo{background:rgba(96,165,250,.18);color:var(--accent)}
+#card{position:absolute;z-index:5;width:300px;pointer-events:none;background:var(--bg);border:1px solid var(--line);border-radius:12px;
+  box-shadow:0 10px 30px rgba(0,0,0,.25);padding:10px 10px 8px}
+.ch{display:flex;justify-content:space-between;font-weight:700;font-size:15px}
+.sub{font-size:12px;margin:2px 0 6px;color:var(--muted)}
+#sv{width:100%;height:120px;display:block}
+.base{stroke:var(--muted);stroke-dasharray:3 3;stroke-width:1;opacity:.6}
+.ft{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-top:4px}
+@media (max-width:380px){td,th{padding:7px 6px}.mini{display:none}}
+</style>
+"""
+
+
+def hover_table(df: pd.DataFrame, cols: list, charts: dict, key: str = "symbol"):
+    """Render a table where hovering (or tapping) a row pops up that stock's intraday chart."""
+    if df is None or df.empty:
+        return
+    rows = json.loads(df.to_json(orient="records"))
+    first = next((v[0][0] for v in charts.values() if v), 0)
+    data = {"rows": rows, "cols": cols, "charts": charts, "key": key, "firstMs": first}
+    html = (HOVER_TABLE_JS
+            .replace("__DATA__", json.dumps(data).replace("<", "\\u003c"))
+            .replace("__PAL__", json.dumps(PAL)))
+    height = max(205, 40 + 41 * len(rows) + 6)
+    if hasattr(st, "iframe"):
+        st.iframe(html.strip(), height=height)
+    else:
+        components.html(html, height=height, scrolling=False)
+
+
+# ------------------------------------------------------------------ board
 
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def live_board():
     now = datetime.now(IST)
     status = market_status()
+    dot = "🟢" if str(status).lower().startswith("open") else "⚪"
     c1, c2 = st.columns([3, 1])
-    c1.markdown(f"**Market:** {status} &nbsp;·&nbsp; updated {now:%d %b %Y, %H:%M:%S} IST")
+    c1.markdown(f"{dot} **Market {status}** &nbsp;·&nbsp; updated {now:%d %b %Y, %H:%M:%S} IST")
     if c2.button("Refresh now", width="stretch"):
         st.cache_data.clear()
 
-    tab1, tab2, tab3 = st.tabs(["Institutional deals", "Big-money stocks", "FII / DII"])
+    tab1, tab2, tab3 = st.tabs(["🏦 Institutional deals", "💰 Big-money stocks", "🌍 FII / DII"])
 
     # ---- Deals
     with tab1:
@@ -264,21 +533,58 @@ def live_board():
             m1, m2, m3 = st.columns(3)
             m1.metric("Institutional buying", f"₹{buy_v:,.0f} cr")
             m2.metric("Institutional selling", f"₹{sell_v:,.0f} cr")
-            m3.metric("Deals today", len(deals))
+            m3.metric(f"Net · {len(deals)} deals today", fmt_cr(buy_v - sell_v))
 
+            tb, ts = top_by_stock(deals, "BUY"), top_by_stock(deals, "SELL")
+            charts = charts_for(tuple(list(tb.get("symbol", [])) + list(ts.get("symbol", []))))
+            st.caption("Hover over a stock (or tap it on your phone) to see today's price chart.")
             b, s = st.columns(2)
             with b:
-                st.subheader("🟢 Top 5 bought")
-                t = top_by_stock(deals, "BUY")
-                st.dataframe(t, hide_index=True, width="stretch",
-                             column_config={"value_cr": st.column_config.NumberColumn("₹ cr", format="%.1f"),
-                                            "symbol": "Stock", "who": "Type", "buyers": "Buyers"})
+                st.markdown("#### 🟢 Top 5 bought")
+                if tb.empty:
+                    st.caption("No institutional buying yet.")
+                hover_table(tb, [
+                    {"key": "symbol", "label": "Stock"},
+                    {"key": "value_cr", "label": "Bought", "fmt": "cr", "align": "r", "bar": True, "color": "up"},
+                    {"key": "who", "label": "Type", "pill": True},
+                ], charts)
+                if not tb.empty:
+                    st.caption("Buyers: " + " · ".join(f"**{r.symbol}** {r.names}" for r in tb.itertuples()))
             with s:
-                st.subheader("🔴 Top 5 sold")
-                t = top_by_stock(deals, "SELL")
-                st.dataframe(t, hide_index=True, width="stretch",
-                             column_config={"value_cr": st.column_config.NumberColumn("₹ cr", format="%.1f"),
-                                            "symbol": "Stock", "who": "Type", "buyers": "Sellers"})
+                st.markdown("#### 🔴 Top 5 sold")
+                if ts.empty:
+                    st.caption("No institutional selling yet.")
+                hover_table(ts, [
+                    {"key": "symbol", "label": "Stock"},
+                    {"key": "value_cr", "label": "Sold", "fmt": "cr", "align": "r", "bar": True, "color": "down"},
+                    {"key": "who", "label": "Type", "pill": True},
+                ], charts)
+                if not ts.empty:
+                    st.caption("Sellers: " + " · ".join(f"**{r.symbol}** {r.names}" for r in ts.itertuples()))
+
+            # Net flow by stock
+            if not inst.empty:
+                net = (inst.assign(signed=inst["value_cr"].where(inst["side"] == "BUY", -inst["value_cr"]))
+                           .groupby("symbol")["signed"].sum())
+                net = net.reindex(net.abs().sort_values(ascending=False).index).head(12).sort_values()
+                fig = go.Figure(go.Bar(
+                    x=net.values, y=net.index, orientation="h",
+                    marker_color=[PAL["up"] if v >= 0 else PAL["down"] for v in net.values],
+                    text=[fmt_cr(v) for v in net.values], textposition="auto",
+                    hovertemplate="%{y}: %{text}<extra></extra>",
+                ))
+                fig.update_layout(title="Net institutional money by stock (buy minus sell)")
+                show_fig(style_fig(fig, height=max(260, 34 * len(net) + 70)))
+
+                split = (inst.groupby(["who", "side"])["value_cr"].sum().reset_index())
+                split["who"] = split["who"].str.replace(" institution", "")
+                split["side"] = split["side"].str.title()
+                fig2 = px.bar(split, x="who", y="value_cr", color="side", barmode="group",
+                              color_discrete_map={"Buy": PAL["up"], "Sell": PAL["down"]},
+                              labels={"who": "", "value_cr": "₹ crore", "side": ""},
+                              title="Who is buying and who is selling")
+                fig2.update_traces(hovertemplate="%{x} %{fullData.name}: ₹%{y:,.0f} cr<extra></extra>")
+                show_fig(style_fig(fig2, height=300))
 
             with st.expander("All deals today"):
                 show_prop = st.toggle("Include prop/HFT desks and individuals", value=False)
@@ -295,55 +601,92 @@ def live_board():
     with tab2:
         try:
             ma = fetch_most_active()
-            st.subheader("Highest traded value right now")
-            if ma.empty:
-                st.info("No live trading data yet.")
-            else:
-                top = ma.head(10).copy()
-                top["delivery_pct"] = [fetch_delivery(s) for s in top["symbol"]]
-                st.dataframe(
-                    top, hide_index=True, width="stretch",
-                    column_config={
-                        "symbol": "Stock", "ltp": "Price",
-                        "chg_pct": st.column_config.NumberColumn("Change %", format="%.2f"),
-                        "value_cr": st.column_config.NumberColumn("Traded ₹ cr", format="%.0f"),
-                        "delivery_pct": st.column_config.NumberColumn("Delivery %", format="%.1f"),
-                    },
-                )
-                st.caption("High traded value with high delivery % (shares actually taken "
-                           "into demat, not squared off) usually points to large, longer-term buyers.")
         except Exception as e:
             show_error("most active stocks", e)
-
+            ma = pd.DataFrame()
         try:
             vs = fetch_volume_spurts()
-            st.subheader("Unusual volume spikes")
-            if vs.empty:
-                st.info("No volume spikes yet.")
-            else:
-                st.dataframe(
-                    vs.head(10), hide_index=True, width="stretch",
-                    column_config={
-                        "symbol": "Stock", "ltp": "Price",
-                        "chg_pct": st.column_config.NumberColumn("Change %", format="%.2f"),
-                        "vol_x_avg": st.column_config.NumberColumn("Volume vs 1-week avg", format="%.1f×"),
-                    },
-                )
-                st.caption("Price up on a big volume spike = buying pressure; price down = selling pressure.")
         except Exception as e:
             show_error("volume spikes", e)
+            vs = pd.DataFrame()
+
+        top = ma.head(10).copy() if not ma.empty else ma
+        if not top.empty:
+            top["delivery_pct"] = [fetch_delivery(s) for s in top["symbol"]]
+        charts = charts_for(tuple(list(top.get("symbol", [])) + list(vs.head(10).get("symbol", []))))
+
+        if not ma.empty:
+            tm = ma.head(25)
+            fig = px.treemap(tm, path=["symbol"], values="value_cr", color="chg_pct",
+                             color_continuous_scale=[[0, PAL["down"]], [0.5, "#6b7280"], [1, PAL["up"]]],
+                             range_color=[-3, 3], custom_data=["ltp", "chg_pct", "value_cr"],
+                             title="Where the money is trading right now (box size = traded value, colour = % change)")
+            fig.update_traces(texttemplate="<b>%{label}</b><br>%{customdata[1]:+.2f}%",
+                              hovertemplate="<b>%{label}</b><br>₹%{customdata[0]:,.2f} · %{customdata[1]:+.2f}%"
+                                            "<br>Traded ₹%{customdata[2]:,.0f} cr<extra></extra>")
+            fig.update_coloraxes(showscale=False)
+            show_fig(style_fig(fig, height=380))
+
+            st.markdown("#### Highest traded value")
+            st.caption("Hover over a stock (or tap it) for today's chart. High delivery % means "
+                       "buyers took shares into demat rather than trading them the same day.")
+            hover_table(top, [
+                {"key": "symbol", "label": "Stock"},
+                {"key": "ltp", "label": "Price", "fmt": "price", "align": "r"},
+                {"key": "chg_pct", "label": "Change", "fmt": "pct", "align": "r", "sign": True},
+                {"key": "value_cr", "label": "Traded", "fmt": "cr", "align": "r", "bar": True, "color": "up"},
+                {"key": "delivery_pct", "label": "Delivery", "fmt": "dpct", "align": "r"},
+            ], charts)
+        elif ma.empty:
+            st.info("No live trading data yet.")
+
+        if not vs.empty:
+            st.markdown("#### Unusual volume spikes")
+            st.caption("Price up on a big volume spike suggests buying pressure; price down suggests selling.")
+            v10 = vs.head(10)
+            fig = px.scatter(v10, x="vol_x_avg", y="chg_pct", text="symbol", size="vol_x_avg",
+                             color="chg_pct", color_continuous_scale=[[0, PAL["down"]], [0.5, "#6b7280"], [1, PAL["up"]]],
+                             range_color=[-5, 5],
+                             labels={"vol_x_avg": "Volume vs 1-week average (×)", "chg_pct": "Price change %"})
+            fig.update_traces(textposition="top center",
+                              hovertemplate="<b>%{text}</b><br>%{x:.1f}× normal volume<br>%{y:+.2f}%<extra></extra>")
+            fig.add_hline(y=0, line_dash="dot", line_color=PAL["muted"])
+            fig.update_coloraxes(showscale=False)
+            show_fig(style_fig(fig, height=320))
+            hover_table(v10, [
+                {"key": "symbol", "label": "Stock"},
+                {"key": "ltp", "label": "Price", "fmt": "price", "align": "r"},
+                {"key": "chg_pct", "label": "Change", "fmt": "pct", "align": "r", "sign": True},
+                {"key": "vol_x_avg", "label": "Volume vs avg", "fmt": "x", "align": "r", "bar": True, "color": "up"},
+            ], charts)
 
     # ---- FII / DII
     with tab3:
         try:
             fd = fetch_fii_dii()
             day = fd["date"].iloc[0] if "date" in fd else ""
-            st.subheader(f"Cash market, {day}")
+            st.markdown(f"#### Cash market, {day}")
+            fd["who"] = ["FII / FPI" if "FII" in str(c).upper() else "DII" for c in fd["category"]]
             cols = st.columns(len(fd))
             for col, (_, r) in zip(cols, fd.iterrows()):
-                name = "FII / FPI" if "FII" in str(r["category"]).upper() else "DII"
-                col.metric(name, fmt_cr(r["netValue"]),
-                           help=f"Bought ₹{r['buyValue']:,.0f} cr · Sold ₹{r['sellValue']:,.0f} cr")
+                col.metric(r["who"], fmt_cr(r["netValue"]),
+                           delta="Net buyers" if r["netValue"] >= 0 else "-Net sellers")
+            long = fd.melt(id_vars="who", value_vars=["buyValue", "sellValue"], var_name="kind", value_name="cr")
+            long["kind"] = long["kind"].map({"buyValue": "Bought", "sellValue": "Sold"})
+            fig = px.bar(long, x="who", y="cr", color="kind", barmode="group", text_auto=",.0f",
+                         color_discrete_map={"Bought": PAL["up"], "Sold": PAL["down"]},
+                         labels={"who": "", "cr": "₹ crore", "kind": ""}, title="Gross buying vs selling")
+            fig.update_traces(hovertemplate="%{x} %{fullData.name}: ₹%{y:,.0f} cr<extra></extra>")
+            show_fig(style_fig(fig, height=320))
+
+            fig2 = go.Figure(go.Bar(
+                x=fd["netValue"], y=fd["who"], orientation="h",
+                marker_color=[PAL["up"] if v >= 0 else PAL["down"] for v in fd["netValue"]],
+                text=[fmt_cr(v) for v in fd["netValue"]], textposition="auto",
+                hovertemplate="%{y}: %{text}<extra></extra>"))
+            fig2.add_vline(x=0, line_color=PAL["muted"])
+            fig2.update_layout(title="Net flow")
+            show_fig(style_fig(fig2, height=220))
             st.caption("NSE releases these provisional totals around 6–7 pm IST each trading day. "
                        "Until then this shows the previous session.")
         except Exception as e:

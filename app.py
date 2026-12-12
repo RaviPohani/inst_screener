@@ -118,7 +118,44 @@ def classify(client: str) -> str:
 
 
 def _num(s):
-    return pd.to_numeric(pd.Series(s).astype(str).str.replace(",", ""), errors="coerce")
+    if s is None:
+        return pd.Series(dtype="float64")
+    s = pd.Series(s)
+    return pd.to_numeric(s.astype(str).str.replace(",", "", regex=False).str.strip()
+                         .replace({"": None, "-": None, "None": None, "nan": None}), errors="coerce")
+
+
+def _pick(df: pd.DataFrame, *names):
+    """First column that exists and has at least one number in it."""
+    for n in names:
+        if n in df.columns:
+            v = _num(df[n])
+            if v.notna().any():
+                return v.reset_index(drop=True)
+    return pd.Series([float("nan")] * len(df))
+
+
+def _rows(j) -> list:
+    """NSE wraps rows differently per endpoint: find the list of records."""
+    if isinstance(j, list):
+        return j
+    if isinstance(j, dict):
+        for k in ("data", "Data", "rows"):
+            v = j.get(k)
+            if isinstance(v, list):
+                return v
+            if isinstance(v, dict):
+                for vv in v.values():
+                    if isinstance(vv, list):
+                        return vv
+        for v in j.values():
+            if isinstance(v, list) and v and isinstance(v[0], dict):
+                return v
+            if isinstance(v, dict):
+                inner = v.get("data")
+                if isinstance(inner, list):
+                    return inner
+    return []
 
 
 @st.cache_data(ttl=REFRESH_SECONDS, show_spinner=False)
@@ -145,29 +182,46 @@ def fetch_deals() -> pd.DataFrame:
 
 @st.cache_data(ttl=REFRESH_SECONDS, show_spinner=False)
 def fetch_most_active() -> pd.DataFrame:
-    j = nse_get("/api/live-analysis-most-active-securities?index=value")
-    df = pd.DataFrame(j.get("data") or [])
-    if df.empty:
-        return df
-    df["value_cr"] = (_num(df.get("totalTradedValue")) / 1e7).round(1)
-    df["chg_pct"] = _num(df.get("pChange")).round(2)
-    df["ltp"] = _num(df.get("lastPrice"))
-    return df[["symbol", "ltp", "chg_pct", "value_cr"]]
+    df = pd.DataFrame(_rows(nse_get("/api/live-analysis-most-active-securities?index=value")))
+    if df.empty or "symbol" not in df.columns:
+        return pd.DataFrame()
+    out = pd.DataFrame({"symbol": df["symbol"].astype(str).str.strip().reset_index(drop=True)})
+    out["ltp"] = _pick(df, "lastPrice", "ltp", "ltP", "closePrice")
+    out["chg_pct"] = _pick(df, "pChange", "perChange", "pchange", "netPrice").round(2)
+    val = _pick(df, "totalTradedValue", "tradedValue", "turnover", "totalTurnover", "value")
+    med = val.median()
+    if pd.notna(med) and med > 1e6:        # rupees
+        val = val / 1e7
+    elif pd.notna(med) and med > 2e3:      # lakhs
+        val = val / 100
+    out["value_cr"] = val.round(1)         # otherwise already in crores
+    return out.dropna(subset=["value_cr"]).sort_values("value_cr", ascending=False).reset_index(drop=True)
 
 
 @st.cache_data(ttl=REFRESH_SECONDS, show_spinner=False)
 def fetch_volume_spurts() -> pd.DataFrame:
-    j = nse_get("/api/live-analysis-volume-gainers")
-    df = pd.DataFrame(j.get("data") or [])
-    if df.empty:
-        return df
-    out = pd.DataFrame({"symbol": df["symbol"]})
-    out["ltp"] = _num(df.get("ltp", df.get("lastPrice")))
-    out["chg_pct"] = _num(df.get("pChange", df.get("perChange"))).round(2)
-    vol = _num(df.get("volume"))
-    avg = _num(df.get("week1AvgVolume", df.get("week2AvgVolume")))
-    out["vol_x_avg"] = (vol / avg).round(1)
-    return out.sort_values("vol_x_avg", ascending=False)
+    df = pd.DataFrame(_rows(nse_get("/api/live-analysis-volume-gainers")))
+    if df.empty or "symbol" not in df.columns:
+        return pd.DataFrame()
+    out = pd.DataFrame({"symbol": df["symbol"].astype(str).str.strip().reset_index(drop=True)})
+    out["ltp"] = _pick(df, "ltp", "lastPrice", "ltP")
+    out["chg_pct"] = _pick(df, "pChange", "perChange", "pchange").round(2)
+    ratio = _pick(df, "week1volChange", "week1VolChange", "volChange", "times")
+    if ratio.isna().all():
+        ratio = _pick(df, "volume", "totalTradedVolume") / _pick(df, "week1AvgVolume", "week2AvgVolume", "avgVolume")
+    out["vol_x_avg"] = ratio.round(1)
+    out = out.dropna(subset=["vol_x_avg"])
+    return out.sort_values("vol_x_avg", ascending=False).reset_index(drop=True)
+
+
+@st.cache_data(ttl=REFRESH_SECONDS, show_spinner=False)
+def raw_sample(path: str) -> dict:
+    """First record of an NSE response, for the data check panel."""
+    try:
+        r = _rows(nse_get(path))
+        return {"rows": len(r), "first": r[0] if r else None}
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"[:200]}
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -182,10 +236,14 @@ def fetch_delivery(symbol: str) -> float | None:
 @st.cache_data(ttl=120, show_spinner=False)
 def fetch_fii_dii() -> pd.DataFrame:
     j = nse_get("/api/fiidiiTradeReact")
-    df = pd.DataFrame(j)
+    df = pd.DataFrame(_rows(j))
+    if df.empty:
+        return df
     for c in ("buyValue", "sellValue", "netValue"):
-        df[c] = _num(df[c])
-    return df
+        df[c] = _num(df[c]).values if c in df.columns else float("nan")
+    if df["netValue"].isna().all():
+        df["netValue"] = df["buyValue"] - df["sellValue"]
+    return df.dropna(subset=["netValue"]).reset_index(drop=True)
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -543,6 +601,212 @@ def hover_table(df: pd.DataFrame, cols: list, charts: dict, key: str = "symbol")
 # ------------------------------------------------------------------ board
 
 
+def render_deals():
+    try:
+        deals = fetch_deals()
+    except Exception as e:
+        show_error("block/bulk deals", e)
+        deals = pd.DataFrame()
+    if deals.empty:
+        st.info("No block or bulk deals published yet today. Block deals print in the "
+                "8:45–9:00 am and 2:05–2:20 pm windows; bulk deals mostly after the close.")
+    else:
+        inst = deals[deals["who"].isin(["Indian institution", "Foreign institution"])]
+        buy_v = inst.loc[inst["side"] == "BUY", "value_cr"].sum()
+        sell_v = inst.loc[inst["side"] == "SELL", "value_cr"].sum()
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Institutional buying", f"₹{buy_v:,.0f} cr")
+        m2.metric("Institutional selling", f"₹{sell_v:,.0f} cr")
+        m3.metric(f"Net · {len(deals)} deals today", fmt_cr(buy_v - sell_v))
+
+        tb, ts = top_by_stock(deals, "BUY"), top_by_stock(deals, "SELL")
+        charts = charts_for(tuple(list(tb.get("symbol", [])) + list(ts.get("symbol", []))))
+        st.caption("Hover over a stock (or tap it on your phone) to see its price chart for the latest session.")
+        b, s = st.columns(2)
+        with b:
+            st.markdown("#### 🟢 Top 5 bought")
+            if tb.empty:
+                st.caption("No institutional buying yet.")
+            hover_table(tb, [
+                {"key": "symbol", "label": "Stock"},
+                {"key": "value_cr", "label": "Bought", "fmt": "cr", "align": "r", "bar": True, "color": "up"},
+                {"key": "who", "label": "Type", "pill": True},
+            ], charts)
+            if not tb.empty:
+                st.caption("Buyers: " + " · ".join(f"**{r.symbol}** {r.names}" for r in tb.itertuples()))
+        with s:
+            st.markdown("#### 🔴 Top 5 sold")
+            if ts.empty:
+                st.caption("No institutional selling yet.")
+            hover_table(ts, [
+                {"key": "symbol", "label": "Stock"},
+                {"key": "value_cr", "label": "Sold", "fmt": "cr", "align": "r", "bar": True, "color": "down"},
+                {"key": "who", "label": "Type", "pill": True},
+            ], charts)
+            if not ts.empty:
+                st.caption("Sellers: " + " · ".join(f"**{r.symbol}** {r.names}" for r in ts.itertuples()))
+
+        # Net flow by stock
+        if not inst.empty:
+            net = (inst.assign(signed=inst["value_cr"].where(inst["side"] == "BUY", -inst["value_cr"]))
+                       .groupby("symbol")["signed"].sum())
+            net = net.reindex(net.abs().sort_values(ascending=False).index).head(12).sort_values()
+            fig = go.Figure(go.Bar(
+                x=net.values, y=net.index, orientation="h",
+                marker_color=[PAL["up"] if v >= 0 else PAL["down"] for v in net.values],
+                text=[fmt_cr(v) for v in net.values], textposition="auto",
+                hovertemplate="%{y}: %{text}<extra></extra>",
+            ))
+            fig.update_layout(title="Net institutional money by stock (buy minus sell)")
+            show_fig(style_fig(fig, height=max(260, 34 * len(net) + 70)))
+
+            split = (inst.groupby(["who", "side"])["value_cr"].sum().reset_index())
+            split["who"] = split["who"].str.replace(" institution", "")
+            split["side"] = split["side"].str.title()
+            fig2 = px.bar(split, x="who", y="value_cr", color="side", barmode="group",
+                          color_discrete_map={"Buy": PAL["up"], "Sell": PAL["down"]},
+                          labels={"who": "", "value_cr": "₹ crore", "side": ""},
+                          title="Who is buying and who is selling")
+            fig2.update_traces(hovertemplate="%{x} %{fullData.name}: ₹%{y:,.0f} cr<extra></extra>")
+            show_fig(style_fig(fig2, height=300))
+
+        with st.expander("All deals today"):
+            show_prop = st.toggle("Include prop/HFT desks and individuals", value=False)
+            view = deals if show_prop else inst
+            st.dataframe(
+                view[["deal", "symbol", "client", "who", "side", "qty", "price", "value_cr"]]
+                .sort_values("value_cr", ascending=False),
+                hide_index=True, width="stretch",
+            )
+        st.caption("Institution type is guessed from the client name. Prop and HFT desks "
+                   "are excluded because they buy and sell the same day.")
+
+
+def render_big_money():
+    try:
+        ma = fetch_most_active()
+    except Exception as e:
+        show_error("most active stocks", e)
+        ma = pd.DataFrame()
+    try:
+        vs = fetch_volume_spurts()
+    except Exception as e:
+        show_error("volume spikes", e)
+        vs = pd.DataFrame()
+
+    top = ma.head(10).copy() if not ma.empty else ma
+    if not top.empty:
+        top["delivery_pct"] = [fetch_delivery(s) for s in top["symbol"]]
+    charts = charts_for(tuple(list(top.get("symbol", [])) + list(vs.head(10).get("symbol", []))))
+
+    if not ma.empty:
+        tm = ma.head(25).copy()
+        tm = tm[tm["value_cr"] > 0]
+        if len(tm) >= 2:
+            tm["chg"] = tm["chg_pct"].fillna(0)
+            tm["ltp_s"] = tm["ltp"].map(lambda v: f"₹{v:,.2f}" if pd.notna(v) else "–")
+            tm["chg_s"] = tm["chg_pct"].map(lambda v: f"{v:+.2f}%" if pd.notna(v) else "")
+            fig = px.treemap(tm, path=["symbol"], values="value_cr", color="chg",
+                             color_continuous_scale=[[0, PAL["down"]], [0.5, "#6b7280"], [1, PAL["up"]]],
+                             range_color=[-3, 3], custom_data=["ltp_s", "chg_s", "value_cr"],
+                             title="Where the money is trading (box size = traded value, colour = % change)")
+            fig.update_traces(texttemplate="<b>%{label}</b><br>%{customdata[1]}",
+                              hovertemplate="<b>%{label}</b><br>%{customdata[0]} %{customdata[1]}"
+                                            "<br>Traded ₹%{customdata[2]:,.0f} cr<extra></extra>",
+                              marker=dict(line=dict(width=2, color=PAL["bg"])))
+            fig.update_coloraxes(showscale=False)
+            show_fig(style_fig(fig, height=380))
+
+        st.markdown("#### Highest traded value")
+        st.caption("Hover over a stock (or tap it) for its price chart. High delivery % means "
+                   "buyers took shares into demat rather than trading them the same day.")
+        hover_table(top, [
+            {"key": "symbol", "label": "Stock"},
+            {"key": "ltp", "label": "Price", "fmt": "price", "align": "r"},
+            {"key": "chg_pct", "label": "Change", "fmt": "pct", "align": "r", "sign": True},
+            {"key": "value_cr", "label": "Traded", "fmt": "cr", "align": "r", "bar": True, "color": "up"},
+            {"key": "delivery_pct", "label": "Delivery", "fmt": "dpct", "align": "r"},
+        ], charts)
+    elif ma.empty:
+        st.info("No live trading data yet.")
+
+    if vs.empty:
+        st.info("No volume-spike data from NSE right now.")
+    else:
+        st.markdown("#### Unusual volume spikes")
+        st.caption("Price up on a big volume spike suggests buying pressure; price down suggests selling.")
+        v10 = vs.head(10)
+        pv = v10.dropna(subset=["vol_x_avg"]).copy()
+        if not pv.empty:
+            import math
+            pv["chg"] = pv["chg_pct"].fillna(0)
+            sizes = [12 + 8 * math.log10(max(1.0, float(x))) for x in pv["vol_x_avg"]]
+            fig = go.Figure(go.Scatter(
+                x=pv["vol_x_avg"], y=pv["chg"], mode="markers+text", text=pv["symbol"],
+                textposition="top center",
+                marker=dict(size=sizes, color=[PAL["up"] if c >= 0 else PAL["down"] for c in pv["chg"]],
+                            opacity=0.8, line=dict(width=1, color=PAL["bg"])),
+                hovertemplate="<b>%{text}</b><br>%{x:,.1f}× normal volume<br>%{y:+.2f}%<extra></extra>"))
+            fig.add_hline(y=0, line_dash="dot", line_color=PAL["muted"])
+            fig.update_xaxes(type="log", title="Volume vs 1-week average (×, log scale)")
+            fig.update_yaxes(title="Price change %")
+            show_fig(style_fig(fig, height=340))
+        hover_table(v10, [
+            {"key": "symbol", "label": "Stock"},
+            {"key": "ltp", "label": "Price", "fmt": "price", "align": "r"},
+            {"key": "chg_pct", "label": "Change", "fmt": "pct", "align": "r", "sign": True},
+            {"key": "vol_x_avg", "label": "Volume vs avg", "fmt": "x", "align": "r", "bar": True, "color": "up"},
+        ], charts)
+
+
+def render_fii():
+    try:
+        fd = fetch_fii_dii()
+    except Exception as e:
+        show_error("FII/DII data", e)
+        return
+    if fd.empty:
+        st.info("NSE hasn't published FII/DII figures yet.")
+        return
+    day = fd["date"].iloc[0] if "date" in fd else ""
+    st.markdown(f"#### Cash market, {day}")
+    cat = fd["category"] if "category" in fd else pd.Series([""] * len(fd))
+    fd["who"] = ["FII / FPI" if ("FII" in str(c).upper() or "FPI" in str(c).upper()) else "DII" for c in cat]
+    cols = st.columns(len(fd))
+    for col, (_, r) in zip(cols, fd.iterrows()):
+        col.metric(r["who"], fmt_cr(r["netValue"]),
+                   delta="Net buyers" if r["netValue"] >= 0 else "-Net sellers")
+    if fd[["buyValue", "sellValue"]].notna().all().all():
+        long = fd.melt(id_vars="who", value_vars=["buyValue", "sellValue"], var_name="kind", value_name="cr")
+        long["kind"] = long["kind"].map({"buyValue": "Bought", "sellValue": "Sold"})
+        fig = px.bar(long, x="who", y="cr", color="kind", barmode="group", text_auto=",.0f",
+                     color_discrete_map={"Bought": PAL["up"], "Sold": PAL["down"]},
+                     labels={"who": "", "cr": "₹ crore", "kind": ""}, title="Gross buying vs selling")
+        fig.update_traces(hovertemplate="%{x} %{fullData.name}: ₹%{y:,.0f} cr<extra></extra>")
+        show_fig(style_fig(fig, height=320))
+    fig2 = go.Figure(go.Bar(
+        x=fd["netValue"], y=fd["who"], orientation="h",
+        marker_color=[PAL["up"] if v >= 0 else PAL["down"] for v in fd["netValue"]],
+        text=[fmt_cr(v) for v in fd["netValue"]], textposition="auto",
+        hovertemplate="%{y}: %{text}<extra></extra>"))
+    fig2.add_vline(x=0, line_color=PAL["muted"])
+    fig2.update_layout(title="Net flow")
+    show_fig(style_fig(fig2, height=220))
+    st.caption("NSE releases these provisional totals around 6–7 pm IST each trading day. "
+               "Until then this shows the previous session.")
+
+
+def safe(fn, name: str):
+    """Run one tab; if it fails, show a short note instead of breaking the whole app."""
+    try:
+        fn()
+    except Exception as e:
+        st.error(f"Something went wrong drawing {name}. The other tabs still work. "
+                 "Open “Data check” at the bottom of the page and send me what it shows.")
+        with st.expander("Error details"):
+            st.code(f"{type(e).__name__}: {e}"[:600])
+
+
 @st.fragment(run_every=REFRESH_SECONDS)
 def live_board():
     now = datetime.now(IST)
@@ -554,182 +818,12 @@ def live_board():
         st.cache_data.clear()
 
     tab1, tab2, tab3 = st.tabs(["🏦 Institutional deals", "💰 Big-money stocks", "🌍 FII / DII"])
-
-    # ---- Deals
     with tab1:
-        try:
-            deals = fetch_deals()
-        except Exception as e:
-            show_error("block/bulk deals", e)
-            deals = pd.DataFrame()
-        if deals.empty:
-            st.info("No block or bulk deals published yet today. Block deals print in the "
-                    "8:45–9:00 am and 2:05–2:20 pm windows; bulk deals mostly after the close.")
-        else:
-            inst = deals[deals["who"].isin(["Indian institution", "Foreign institution"])]
-            buy_v = inst.loc[inst["side"] == "BUY", "value_cr"].sum()
-            sell_v = inst.loc[inst["side"] == "SELL", "value_cr"].sum()
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Institutional buying", f"₹{buy_v:,.0f} cr")
-            m2.metric("Institutional selling", f"₹{sell_v:,.0f} cr")
-            m3.metric(f"Net · {len(deals)} deals today", fmt_cr(buy_v - sell_v))
-
-            tb, ts = top_by_stock(deals, "BUY"), top_by_stock(deals, "SELL")
-            charts = charts_for(tuple(list(tb.get("symbol", [])) + list(ts.get("symbol", []))))
-            st.caption("Hover over a stock (or tap it on your phone) to see its price chart for the latest session.")
-            b, s = st.columns(2)
-            with b:
-                st.markdown("#### 🟢 Top 5 bought")
-                if tb.empty:
-                    st.caption("No institutional buying yet.")
-                hover_table(tb, [
-                    {"key": "symbol", "label": "Stock"},
-                    {"key": "value_cr", "label": "Bought", "fmt": "cr", "align": "r", "bar": True, "color": "up"},
-                    {"key": "who", "label": "Type", "pill": True},
-                ], charts)
-                if not tb.empty:
-                    st.caption("Buyers: " + " · ".join(f"**{r.symbol}** {r.names}" for r in tb.itertuples()))
-            with s:
-                st.markdown("#### 🔴 Top 5 sold")
-                if ts.empty:
-                    st.caption("No institutional selling yet.")
-                hover_table(ts, [
-                    {"key": "symbol", "label": "Stock"},
-                    {"key": "value_cr", "label": "Sold", "fmt": "cr", "align": "r", "bar": True, "color": "down"},
-                    {"key": "who", "label": "Type", "pill": True},
-                ], charts)
-                if not ts.empty:
-                    st.caption("Sellers: " + " · ".join(f"**{r.symbol}** {r.names}" for r in ts.itertuples()))
-
-            # Net flow by stock
-            if not inst.empty:
-                net = (inst.assign(signed=inst["value_cr"].where(inst["side"] == "BUY", -inst["value_cr"]))
-                           .groupby("symbol")["signed"].sum())
-                net = net.reindex(net.abs().sort_values(ascending=False).index).head(12).sort_values()
-                fig = go.Figure(go.Bar(
-                    x=net.values, y=net.index, orientation="h",
-                    marker_color=[PAL["up"] if v >= 0 else PAL["down"] for v in net.values],
-                    text=[fmt_cr(v) for v in net.values], textposition="auto",
-                    hovertemplate="%{y}: %{text}<extra></extra>",
-                ))
-                fig.update_layout(title="Net institutional money by stock (buy minus sell)")
-                show_fig(style_fig(fig, height=max(260, 34 * len(net) + 70)))
-
-                split = (inst.groupby(["who", "side"])["value_cr"].sum().reset_index())
-                split["who"] = split["who"].str.replace(" institution", "")
-                split["side"] = split["side"].str.title()
-                fig2 = px.bar(split, x="who", y="value_cr", color="side", barmode="group",
-                              color_discrete_map={"Buy": PAL["up"], "Sell": PAL["down"]},
-                              labels={"who": "", "value_cr": "₹ crore", "side": ""},
-                              title="Who is buying and who is selling")
-                fig2.update_traces(hovertemplate="%{x} %{fullData.name}: ₹%{y:,.0f} cr<extra></extra>")
-                show_fig(style_fig(fig2, height=300))
-
-            with st.expander("All deals today"):
-                show_prop = st.toggle("Include prop/HFT desks and individuals", value=False)
-                view = deals if show_prop else inst
-                st.dataframe(
-                    view[["deal", "symbol", "client", "who", "side", "qty", "price", "value_cr"]]
-                    .sort_values("value_cr", ascending=False),
-                    hide_index=True, width="stretch",
-                )
-            st.caption("Institution type is guessed from the client name. Prop and HFT desks "
-                       "are excluded because they buy and sell the same day.")
-
-    # ---- Big money stocks
+        safe(render_deals, "institutional deals")
     with tab2:
-        try:
-            ma = fetch_most_active()
-        except Exception as e:
-            show_error("most active stocks", e)
-            ma = pd.DataFrame()
-        try:
-            vs = fetch_volume_spurts()
-        except Exception as e:
-            show_error("volume spikes", e)
-            vs = pd.DataFrame()
-
-        top = ma.head(10).copy() if not ma.empty else ma
-        if not top.empty:
-            top["delivery_pct"] = [fetch_delivery(s) for s in top["symbol"]]
-        charts = charts_for(tuple(list(top.get("symbol", [])) + list(vs.head(10).get("symbol", []))))
-
-        if not ma.empty:
-            tm = ma.head(25)
-            fig = px.treemap(tm, path=["symbol"], values="value_cr", color="chg_pct",
-                             color_continuous_scale=[[0, PAL["down"]], [0.5, "#6b7280"], [1, PAL["up"]]],
-                             range_color=[-3, 3], custom_data=["ltp", "chg_pct", "value_cr"],
-                             title="Where the money is trading right now (box size = traded value, colour = % change)")
-            fig.update_traces(texttemplate="<b>%{label}</b><br>%{customdata[1]:+.2f}%",
-                              hovertemplate="<b>%{label}</b><br>₹%{customdata[0]:,.2f} · %{customdata[1]:+.2f}%"
-                                            "<br>Traded ₹%{customdata[2]:,.0f} cr<extra></extra>")
-            fig.update_coloraxes(showscale=False)
-            show_fig(style_fig(fig, height=380))
-
-            st.markdown("#### Highest traded value")
-            st.caption("Hover over a stock (or tap it) for its price chart. High delivery % means "
-                       "buyers took shares into demat rather than trading them the same day.")
-            hover_table(top, [
-                {"key": "symbol", "label": "Stock"},
-                {"key": "ltp", "label": "Price", "fmt": "price", "align": "r"},
-                {"key": "chg_pct", "label": "Change", "fmt": "pct", "align": "r", "sign": True},
-                {"key": "value_cr", "label": "Traded", "fmt": "cr", "align": "r", "bar": True, "color": "up"},
-                {"key": "delivery_pct", "label": "Delivery", "fmt": "dpct", "align": "r"},
-            ], charts)
-        elif ma.empty:
-            st.info("No live trading data yet.")
-
-        if not vs.empty:
-            st.markdown("#### Unusual volume spikes")
-            st.caption("Price up on a big volume spike suggests buying pressure; price down suggests selling.")
-            v10 = vs.head(10)
-            fig = px.scatter(v10, x="vol_x_avg", y="chg_pct", text="symbol", size="vol_x_avg",
-                             color="chg_pct", color_continuous_scale=[[0, PAL["down"]], [0.5, "#6b7280"], [1, PAL["up"]]],
-                             range_color=[-5, 5],
-                             labels={"vol_x_avg": "Volume vs 1-week average (×)", "chg_pct": "Price change %"})
-            fig.update_traces(textposition="top center",
-                              hovertemplate="<b>%{text}</b><br>%{x:.1f}× normal volume<br>%{y:+.2f}%<extra></extra>")
-            fig.add_hline(y=0, line_dash="dot", line_color=PAL["muted"])
-            fig.update_coloraxes(showscale=False)
-            show_fig(style_fig(fig, height=320))
-            hover_table(v10, [
-                {"key": "symbol", "label": "Stock"},
-                {"key": "ltp", "label": "Price", "fmt": "price", "align": "r"},
-                {"key": "chg_pct", "label": "Change", "fmt": "pct", "align": "r", "sign": True},
-                {"key": "vol_x_avg", "label": "Volume vs avg", "fmt": "x", "align": "r", "bar": True, "color": "up"},
-            ], charts)
-
-    # ---- FII / DII
+        safe(render_big_money, "big-money stocks")
     with tab3:
-        try:
-            fd = fetch_fii_dii()
-            day = fd["date"].iloc[0] if "date" in fd else ""
-            st.markdown(f"#### Cash market, {day}")
-            fd["who"] = ["FII / FPI" if "FII" in str(c).upper() else "DII" for c in fd["category"]]
-            cols = st.columns(len(fd))
-            for col, (_, r) in zip(cols, fd.iterrows()):
-                col.metric(r["who"], fmt_cr(r["netValue"]),
-                           delta="Net buyers" if r["netValue"] >= 0 else "-Net sellers")
-            long = fd.melt(id_vars="who", value_vars=["buyValue", "sellValue"], var_name="kind", value_name="cr")
-            long["kind"] = long["kind"].map({"buyValue": "Bought", "sellValue": "Sold"})
-            fig = px.bar(long, x="who", y="cr", color="kind", barmode="group", text_auto=",.0f",
-                         color_discrete_map={"Bought": PAL["up"], "Sold": PAL["down"]},
-                         labels={"who": "", "cr": "₹ crore", "kind": ""}, title="Gross buying vs selling")
-            fig.update_traces(hovertemplate="%{x} %{fullData.name}: ₹%{y:,.0f} cr<extra></extra>")
-            show_fig(style_fig(fig, height=320))
-
-            fig2 = go.Figure(go.Bar(
-                x=fd["netValue"], y=fd["who"], orientation="h",
-                marker_color=[PAL["up"] if v >= 0 else PAL["down"] for v in fd["netValue"]],
-                text=[fmt_cr(v) for v in fd["netValue"]], textposition="auto",
-                hovertemplate="%{y}: %{text}<extra></extra>"))
-            fig2.add_vline(x=0, line_color=PAL["muted"])
-            fig2.update_layout(title="Net flow")
-            show_fig(style_fig(fig2, height=220))
-            st.caption("NSE releases these provisional totals around 6–7 pm IST each trading day. "
-                       "Until then this shows the previous session.")
-        except Exception as e:
-            show_error("FII/DII data", e)
+        safe(render_fii, "FII / DII")
 
 
 st.title("📈 Live institutional money tracker")
@@ -747,3 +841,13 @@ with st.expander("What \"live\" means here"):
         "- **FII/DII:** NSE publishes these once a day, in the evening. Nobody gets intraday FII/DII "
         "figures by stock; tools that claim to are estimating."
     )
+
+with st.expander("Data check (for troubleshooting)"):
+    st.caption("What NSE is sending right now. If a tab looks wrong, screenshot this and share it.")
+    for label, path in (("Deals", "/api/snapshot-capital-market-largedeal"),
+                        ("Most active", "/api/live-analysis-most-active-securities?index=value"),
+                        ("Volume gainers", "/api/live-analysis-volume-gainers"),
+                        ("FII/DII", "/api/fiidiiTradeReact")):
+        st.markdown(f"**{label}**")
+        st.json(raw_sample(path), expanded=False)
+

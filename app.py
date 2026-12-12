@@ -203,29 +203,65 @@ def market_status() -> str:
 
 
 
-def _intraday(sess: requests.Session, symbol: str) -> list:
-    """Today's price line for one stock as [[epoch_ms, price], ...], about 150 points."""
-    try:
-        r = sess.get(f"{BASE}/api/chart-databyindex?index={requests.utils.quote(symbol)}EQN", timeout=10)
-        j = r.json()
-        pts = j.get("grapthData") or j.get("graphData") or []
-        pts = [[int(p[0]), float(p[1])] for p in pts if p and p[1] is not None]
-        if len(pts) > 150:
-            step = len(pts) / 150
-            pts = [pts[int(i * step)] for i in range(150)] + [pts[-1]]
-        return pts
-    except Exception:
+YAHOO_HEADERS = {"User-Agent": HEADERS["User-Agent"], "Accept": "application/json"}
+
+
+def _thin(pts: list, n: int = 150) -> list:
+    if len(pts) > n:
+        step = len(pts) / n
+        pts = [pts[int(i * step)] for i in range(n)] + [pts[-1]]
+    return pts
+
+
+def _nse_line(sess, symbol: str) -> list:
+    """NSE intraday line as [[epoch_ms, price], ...] in true UTC epoch."""
+    if sess is None:
         return []
+    r = sess.get(f"{BASE}/api/chart-databyindex?index={requests.utils.quote(symbol)}EQN", timeout=10)
+    j = r.json()
+    pts = j.get("grapthData") or j.get("graphData") or []
+    pts = [[int(p[0]), float(p[1])] for p in pts if p and len(p) > 1 and p[1] is not None]
+    if pts and datetime.fromtimestamp(pts[0][0] / 1000, timezone.utc).hour >= 9:
+        # NSE stamps IST clock time as if it were UTC; shift to real epoch.
+        pts = [[t - 19_800_000, v] for t, v in pts]
+    return pts
+
+
+def _yahoo_line(symbol: str) -> list:
+    """Backup source: Yahoo Finance 5-minute bars for the latest session."""
+    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/"
+           f"{requests.utils.quote(symbol + '.NS')}?range=5d&interval=5m")
+    r = requests.get(url, headers=YAHOO_HEADERS, timeout=10)
+    res = r.json()["chart"]["result"][0]
+    ts = res.get("timestamp") or []
+    closes = res["indicators"]["quote"][0].get("close") or []
+    pts = [[int(t) * 1000, float(c)] for t, c in zip(ts, closes) if c is not None]
+    if not pts:
+        return []
+    last_day = datetime.fromtimestamp(pts[-1][0] / 1000, IST).date()
+    return [p for p in pts if datetime.fromtimestamp(p[0] / 1000, IST).date() == last_day]
+
+
+def _intraday(sess, symbol: str) -> dict:
+    """Latest session's price line for one stock: NSE first, Yahoo Finance as backup."""
+    for src, fn in (("NSE", lambda: _nse_line(sess, symbol)), ("Yahoo Finance", lambda: _yahoo_line(symbol))):
+        try:
+            pts = fn()
+            if len(pts) > 1:
+                return {"pts": _thin(pts), "src": src}
+        except Exception:
+            continue
+    return {"pts": [], "src": ""}
 
 
 @st.cache_data(ttl=60, show_spinner=False)
 def charts_for(symbols: tuple) -> dict:
-    """Intraday lines for up to 40 stocks, fetched in parallel."""
+    """Price lines for up to 40 stocks, fetched in parallel."""
     syms = list(dict.fromkeys(s for s in symbols if s))[:40]
     try:
         sess = nse_session()
     except Exception:
-        return {}
+        sess = None
     with ThreadPoolExecutor(max_workers=6) as ex:
         return dict(zip(syms, ex.map(lambda s: _intraday(sess, s), syms)))
 
@@ -329,6 +365,7 @@ HOVER_TABLE_JS = r"""
 <div class="ft"><span id="t0"></span><span id="hl"></span><span id="t1"></span></div></div></div>
 <script>
 const D = __DATA__, P = __PAL__;
+const ptsOf = sym => ((D.charts[sym] || {}).pts) || [];
 const root = document.documentElement;
 Object.entries(P).forEach(([k, v]) => root.style.setProperty('--' + k, v));
 const fmt = {
@@ -351,7 +388,7 @@ D.rows.forEach(r => {
     const v = r[c.key];
     if (c.key === D.key) {
       const s = document.createElement('span'); s.className = 'sym'; s.textContent = v;
-      const pts = D.charts[v] || [];
+      const pts = ptsOf(v);
       td.append(s);
       if (pts.length > 1) td.append(spark(pts));
     } else if (c.pill) {
@@ -376,11 +413,12 @@ D.rows.forEach(r => {
 });
 
 function istFmt(ms) {
-  const d = new Date(ms);
-  const shifted = new Date(D.firstMs).getUTCHours() === 9;  // NSE stamps IST as if it were UTC
-  const hh = shifted ? d.getUTCHours() : Number(d.toLocaleString('en-GB', {hour: '2-digit', hour12: false, timeZone: 'Asia/Kolkata'}));
-  const mm = shifted ? d.getUTCMinutes() : Number(d.toLocaleString('en-GB', {minute: '2-digit', timeZone: 'Asia/Kolkata'}));
-  return String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
+  return new Date(ms).toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata'});
+}
+function istDay(ms) {
+  const f = d => new Date(d).toLocaleDateString('en-CA', {timeZone: 'Asia/Kolkata'});
+  return f(ms) === f(Date.now()) ? 'today'
+    : new Date(ms).toLocaleDateString('en-IN', {weekday: 'short', day: 'numeric', month: 'short', timeZone: 'Asia/Kolkata'});
 }
 function spark(pts) {
   const ns = 'http://www.w3.org/2000/svg', w = 64, ht = 20;
@@ -391,12 +429,12 @@ function spark(pts) {
   path.setAttribute('class', ys[ys.length - 1] >= ys[0] ? 'lup' : 'ldown'); s.append(path); return s;
 }
 function draw(sym) {
-  const pts = D.charts[sym] || [], card = document.getElementById('card'), sv = document.getElementById('sv');
+  const pts = ptsOf(sym), card = document.getElementById('card'), sv = document.getElementById('sv');
   document.getElementById('cs').textContent = sym;
   sv.replaceChildren();
   if (pts.length < 2) {
     document.getElementById('cp').textContent = '';
-    document.getElementById('cc').textContent = 'Intraday chart not available yet';
+    document.getElementById('cc').textContent = 'Price chart unavailable right now. Tap Refresh now to retry.';
     ['t0', 'hl', 't1'].forEach(i => document.getElementById(i).textContent = '');
     return;
   }
@@ -421,7 +459,9 @@ function draw(sym) {
   dot.setAttribute('r', 3.5); dot.setAttribute('fill', col); sv.append(dot);
   const last = ys[ys.length - 1], chg = (last / ys[0] - 1) * 100;
   document.getElementById('cp').textContent = fmt.price(last);
-  const cc = document.getElementById('cc'); cc.textContent = (chg >= 0 ? '▲ ' : '▼ ') + fmt.pct(chg) + ' since first trade today';
+  const cc = document.getElementById('cc'); const day = istDay(t1);
+  cc.textContent = (chg >= 0 ? '▲ ' : '▼ ') + fmt.pct(chg) + (day === 'today' ? ' today' : ' on ' + day + ' (last session)')
+    + ' · ' + (D.charts[sym].src || '');
   cc.className = 'sub ' + (up ? 'up' : 'down');
   document.getElementById('t0').textContent = istFmt(t0);
   document.getElementById('t1').textContent = istFmt(t1);
@@ -489,8 +529,7 @@ def hover_table(df: pd.DataFrame, cols: list, charts: dict, key: str = "symbol")
     if df is None or df.empty:
         return
     rows = json.loads(df.to_json(orient="records"))
-    first = next((v[0][0] for v in charts.values() if v), 0)
-    data = {"rows": rows, "cols": cols, "charts": charts, "key": key, "firstMs": first}
+    data = {"rows": rows, "cols": cols, "charts": charts, "key": key}
     html = (HOVER_TABLE_JS
             .replace("__DATA__", json.dumps(data).replace("<", "\\u003c"))
             .replace("__PAL__", json.dumps(PAL)))
@@ -537,7 +576,7 @@ def live_board():
 
             tb, ts = top_by_stock(deals, "BUY"), top_by_stock(deals, "SELL")
             charts = charts_for(tuple(list(tb.get("symbol", [])) + list(ts.get("symbol", []))))
-            st.caption("Hover over a stock (or tap it on your phone) to see today's price chart.")
+            st.caption("Hover over a stock (or tap it on your phone) to see its price chart for the latest session.")
             b, s = st.columns(2)
             with b:
                 st.markdown("#### 🟢 Top 5 bought")
@@ -628,7 +667,7 @@ def live_board():
             show_fig(style_fig(fig, height=380))
 
             st.markdown("#### Highest traded value")
-            st.caption("Hover over a stock (or tap it) for today's chart. High delivery % means "
+            st.caption("Hover over a stock (or tap it) for its price chart. High delivery % means "
                        "buyers took shares into demat rather than trading them the same day.")
             hover_table(top, [
                 {"key": "symbol", "label": "Stock"},
